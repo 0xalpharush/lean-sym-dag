@@ -1,0 +1,11 @@
+name = "lean-sym-dag"
+version = "0.1.0"
+defaultTargets = ["SymDag"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+linter.unusedVariables = true
+
+[[lean_lib]]
+name = "SymDag"
