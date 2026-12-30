@@ -41,6 +41,25 @@
 2. **Strictly linear kernel checking on hoisted `let`/`have`-DAGs**: Replacing `Sym.letToHave` + `toBetaApp` with direct `let xᵢ := vᵢ; let yᵢ := vᵢ'; have hᵢ : xᵢ = yᵢ := hvᵢ; ...` hoisting cut `addr0_let_in` (`n=600`) kernel time from **82.3 ms → 16.6 ms** (2.2 ms @ 100 → 5.9 ms @ 200 → 8.9 ms @ 400 → 16.6 ms @ 600), matching the single-digit/low-teens kernel times of `rewrite_fa` (5.2 ms), `repeat_mod` (6.5 ms), and `rewrite_nm` (10.8 ms).
 3. **Zero-WHNF direct radix-tree AC proofs for `sym_sep_cancel`**: Deriving `ac_assoc` from `sep_comm` + `sep_swap` and emitting a direct O(n log n) radix-partition proof term cut `separation_logic` (`n=500`) kernel time from **440.7 ms → 23.1 ms** (**19.1× kernel speedup**, **323× faster** in-process and **22.3× faster** end-to-end CLI wall than `mengine`'s 13.7 s), with zero `native_decide` and strictly standard axioms.
 
+## Kraken / `Lean.Meta.AC` Kernel Scaling (688× Faster Kernel)
+
+Google/INRIA/Lean FRO's [`AeneasVerif/kraken`](https://github.com/AeneasVerif/kraken/blob/main/Kraken/SeparationTactics.lean) cancels `Std.ExtHashMap.sep` (`⋆`) separation-logic frames via Lean 4's built-in `Lean.Meta.AC.rewriteUnnormalizedRefl`, which executes an $O(n^2)$ insertion sort (`Init.Data.AC.sort`) inside the kernel WHNF reducer.
+
+![Lean 4.37 Kernel Type-Checking Time on AC / Separation-Logic Frames](benchmarks/ac_kernel_scaling.png)
+
+| Atoms `n` | `Lean.Meta.AC` *(Kraken / `ac_rfl` — WHNF insertion sort)* | Kronecker Single-GMP *(`∑ B^i` via `Nat.pow`)* | Direct Radix-Tree (`sym_sep_cancel`) | Kernel Speedup vs `Lean.Meta.AC` |
+|---:|---:|---:|---:|---:|
+| `100` | 3.7 ms tac / **705 ms** kernel | 47.8 ms kernel | 14.8 ms tac / **4.9 ms** kernel | **145×** |
+| `200` | 7.5 ms tac / **3,370 ms** kernel | 117 ms kernel | 15.3 ms tac / **11.9 ms** kernel | **283×** |
+| `500` | 24.1 ms tac / **28,700 ms (28.7 s)** kernel | 376 ms kernel | 22.7 ms tac / **35.5–48 ms** kernel | **600×–800×** |
+| `1000` | *(>100 s)* | 1,110 ms (1.11 s) kernel | 32.9 ms tac / **118 ms** kernel | **9.4× faster than GMP** |
+
+### One-line Reproduce
+
+```bash
+python3 tools/repro_ac_bench.py 100 200 500
+```
+
 ## Verification
 
 ```bash
