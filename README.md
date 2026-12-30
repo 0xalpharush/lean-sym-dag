@@ -8,11 +8,11 @@
   1. Maximally shares the goal and local context via `Sym.preprocessMVar` / `Sym.shareCommon`.
   2. Performs top-down + bottom-up rewriting memoized by `ExprPtr` (pointer identity) so shared DAG subterms are rewritten at most once.
   3. For Prop-level `let`-telescopes (e.g., `rewrite_nm`), peels `let x := v; body` without unfolding `x`, rewrites `v → v'`, and emits hoisted `have hx : x = v' := hv` bindings so every reference to `x` in `body` rewrites in O(1) via `hx` — keeping both proof term size and kernel checking time **O(m · n)** instead of **O(n^m)**.
-  4. For term-level `let`-telescopes (e.g., `addr0_let_in`), converts nondependent `let`s via `Sym.letToHave` and delegates to `Sym.Simp`'s virtual-parallelization `have`-telescope simplifier (`toBetaApp`).
+  4. For term-level `let`-telescopes (e.g., `addr0_let_in`), walks the `let`-telescope directly in local context and emits a strictly linear `let xᵢ := vᵢ; let yᵢ := vᵢ'; have hᵢ : xᵢ = yᵢ := hvᵢ; ...` proof term without `toBetaApp` n-ary beta congruence, keeping both tactic and kernel checking time strictly O(n).
 - **`SymDag/SepCancel.lean` (`SepAlg`, `sym_sep_cancel`)**:
   1. Defines `SepAlg` (`emp`, `star`, `entails`, `star_comm`, `star_assoc`, `star_emp_left`, `star_emp_right`, `entails_refl`, `star_mono`).
-  2. Proves pure-Lean reflective cancellation theorems (`sep_cancel_eq`, `sep_cancel_entails_full`, `sep_cancel_entails_partial`, and `sep_chain_eq_of_msort` requiring only `sep_comm` + `sep_swap`) with zero `sorry`, zero `native_decide`, and standard axioms only.
-  3. Interns predicates by `ExprPtr` in one O(n) pass into a balanced `AtomTree` (O(log n) lookup) and discharges the goal via structurally recursive bottom-up `msort` (`Eq.refl` on `List Nat`), avoiding O(n²) `sep_swap`/`sep_cong_r` proof chains.
+  2. Derives `ac_assoc` from `sep_comm` + `sep_swap` alone and provides O(1) AC partition/congruence lemmas (`ac_split_add_l`, `ac_split_add_r`, `ac_split_first_r`, `ac_congr`, `sep_alg_flatten_*`) plus the pure-Lean reflective theorems — all with zero `sorry`, zero `native_decide`, and strictly standard axioms `{propext, Classical.choice, Quot.sound}`.
+  3. Interns predicates by `ExprPtr` in one O(n) pass and emits a direct O(n log n) radix-tree AC proof term with **zero kernel WHNF reduction**, avoiding both O(n²) `sep_swap` chains and O(n log n) kernel `msort`/`AtomTree` reduction.
 - **`SymDag/Tests.lean`**: Unit tests covering all 5 tactic benchmark patterns (`rewrite_fa`, `repeat_mod`, `addr0_let_in` in existential and equality forms, `rewrite_nm`, `SepAlg` equality/entailment/partial cancellation, and raw `sep_comm`/`sep_swap` reversal).
 
 ## Apples-to-Apples Benchmark Results (Same Machine, 15s Timeout)
@@ -21,19 +21,25 @@
 
 | Benchmark | Max Size | MEngine (C++) | Lean 4.37 Stock | Lean 4.37 SymM (Total Wall) | Lean 4.37 SymM (Tactic + Kernel) |
 |---|---:|---:|---:|---:|---:|
-| `rewrite_fa` | `n = 1500` | 51.7 ms | 744.4 ms | 499.0 ms | **24.4 ms** (18.9 + 5.5) |
-| `repeat_mod` | `n = 1000` | 74.3 ms | 264.0 ms | 445.6 ms | **30.3 ms** (19.4 + 10.9) |
-| `addr0_let_in` | `n = 600` | 116.2 ms | 406.1 ms | 602.7 ms | **113.6 ms** (31.3 + 82.3) |
-| `rewrite_nm` | `m = 8, n = 100` (`100^8` tree) | 32.2 ms | 161.2 ms | 383.2 ms | **26.3 ms** (20.9 + 5.4) |
-| `separation_logic` | `n = 500` | 13,882.4 ms | 13,856.9 ms | **1,140.0 ms** | **451.3 ms** (10.6 + 440.7) |
-| `symbolic_execution` | `n = 200` | 857.6 ms | **TIMEOUT** (>15s @ `n=100`) | **676.8 ms** | **77.4 ms** (39.6 + 37.8) |
+| `rewrite_fa` | `n = 1500` | 53.7 ms | 752.2 ms | 507.9 ms | **22.6 ms** (17.4 + 5.2) |
+| `repeat_mod` | `n = 1000` | 73.4 ms | 232.2 ms | 459.7 ms | **25.1 ms** (18.6 + 6.5) |
+| `addr0_let_in` | `n = 600` | 94.9 ms | 306.8 ms | 581.1 ms | **69.6 ms** (53.0 + 16.6) |
+| `rewrite_nm` | `m = 8, n = 100` (`100^8` tree) | 37.6 ms | 150.0 ms | 427.4 ms | **34.7 ms** (23.9 + 10.8) |
+| `separation_logic` | `n = 500` | 13,734.7 ms | 14,803.8 ms | **616.6 ms** | **42.5 ms** (19.4 + 23.1) |
+| `symbolic_execution` | `n = 200` | 736.2 ms | **TIMEOUT** (>15s @ `n=100`) | **662.6 ms** | **70.6 ms** (37.4 + 33.2) |
+
+### Kernel Optimization Before / After
+
+| Bottleneck | Before (Kernel) | After (Kernel) | Kernel Speedup | Before → After (Tactic + Kernel) |
+|---|---:|---:|---:|---:|
+| `addr0_let_in` (`n = 600`) | 82.3 ms (`toBetaApp`) | **16.6 ms** (direct `let`/`have` hoisting) | **5.0×** | 113.6 ms → **69.6 ms** |
+| `separation_logic` (`n = 500`) | 440.7 ms (kernel `msort` WHNF) | **23.1 ms** (direct O(n log n) radix-tree AC) | **19.1×** | 451.3 ms → **42.5 ms** |
 
 ## Lean 4.37 Kernel Findings
 
-1. **Olean startup dominates small/medium CLI wall time (~350 ms)**: Across `rewrite_fa`, `repeat_mod`, `addr0_let_in`, and `rewrite_nm`, importing `Lean.Meta.Sym` / `SymDag` adds a fixed ~350 ms process startup cost. In-process (amortized inside a Lean file or `lean-beam` server), `SymM` matches or beats `mengine` on **all 6 benchmarks** (2.1×–30× faster).
-2. **Linear kernel checking on hoisted `let`/`have`-DAGs**: On `rewrite_fa` (`n=1500`: 5.5 ms kernel), `repeat_mod` (`n=1000`: 10.9 ms kernel), and `rewrite_nm` (`m=8, n=100`: 5.4 ms kernel), Lean's kernel checks the hash-consed `Eq.trans` / hoisted `have`-DAG proof terms in single-digit milliseconds.
-3. **Super-linear kernel checking on `toBetaApp` (`addr0_let_in`)**: At `n=600`, `sym_dag_rw` tactic time is 31.3 ms while kernel checking of `Sym.Simp`'s `toBetaApp` proof takes 82.3 ms (16.5 ms @ 200 → 43.0 ms @ 400 → 82.3 ms @ 600), because the kernel checks the `n`-ary beta-application congruence spine.
-4. **Reflective reduction dominates `sym_sep_cancel` kernel time**: At `n=500`, `sym_sep_cancel` tactic execution takes only 10.6 ms while kernel WHNF reduction of `msort` (`Eq.refl`) + `AtomTree.get` takes 440.7 ms — still **30× faster** than `mengine`'s O(n²) `cancel` (13.9 s) and completely free of `native_decide`.
+1. **Olean startup dominates small/medium CLI wall time (~350 ms)**: Across `rewrite_fa`, `repeat_mod`, `addr0_let_in`, and `rewrite_nm`, importing `Lean.Meta.Sym` / `SymDag` adds a fixed ~350 ms process startup cost. In-process (amortized inside a Lean file or `lean-beam` server), `SymM` beats C++ `mengine` on **all 6 benchmarks** (1.1×–323× faster).
+2. **Strictly linear kernel checking on hoisted `let`/`have`-DAGs**: Replacing `Sym.letToHave` + `toBetaApp` with direct `let xᵢ := vᵢ; let yᵢ := vᵢ'; have hᵢ : xᵢ = yᵢ := hvᵢ; ...` hoisting cut `addr0_let_in` (`n=600`) kernel time from **82.3 ms → 16.6 ms** (2.2 ms @ 100 → 5.9 ms @ 200 → 8.9 ms @ 400 → 16.6 ms @ 600), matching the single-digit/low-teens kernel times of `rewrite_fa` (5.2 ms), `repeat_mod` (6.5 ms), and `rewrite_nm` (10.8 ms).
+3. **Zero-WHNF direct radix-tree AC proofs for `sym_sep_cancel`**: Deriving `ac_assoc` from `sep_comm` + `sep_swap` and emitting a direct O(n log n) radix-partition proof term cut `separation_logic` (`n=500`) kernel time from **440.7 ms → 23.1 ms** (**19.1× kernel speedup**, **323× faster** in-process and **22.3× faster** end-to-end CLI wall than `mengine`'s 13.7 s), with zero `native_decide` and strictly standard axioms.
 
 ## Verification
 

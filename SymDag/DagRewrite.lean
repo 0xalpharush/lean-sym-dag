@@ -14,9 +14,9 @@ Implements `sym_dag_rw [h1, h2, ...]` directly on top of Lean 4.37's `Lean.Meta.
    without unfolding `x`, rewrites `v` to `v'`, and emits a hoisted
    `have hx : x = v' := hv` binding so every occurrence of `x` in `body` rewrites
    in O(1) using `hx`, keeping both proof size and kernel checking time O(m * n).
-4. For term-level `let`-telescopes (such as `addr0_let_in`), converts nondependent
-   `let`s via `Sym.letToHave` and delegates to `Sym.Simp`'s virtual-parallelization
-   `have`-telescope simplifier (`toBetaApp`), producing linear-time kernel proofs.
+4. For term-level `let`-telescopes (such as `addr0_let_in`), walks the `let`-telescope
+   directly in local context and emits a strictly linear `let x := v; let y := v'; have h : x = y := hv; ...`
+   proof term without `toBetaApp` n-ary beta congruence, achieving O(n) tactic and kernel time.
 -/
 
 open Lean Meta Elab Tactic Sym
@@ -121,19 +121,6 @@ private def tryRules (e : Expr) : DagRwM RwResult := do
       return r
   return .rfl
 
-/-- Rewrite a term-level `let`-telescope via `Sym.letToHave` + `Sym.Simp` (virtual parallelization). -/
-private def rwTermLet (e : Expr) : DagRwM RwResult := do
-  let thms ← read
-  let eHave ← Sym.letToHave e
-  let methods : Sym.Simp.Methods := {
-    pre := thms.rewrite
-    post := thms.rewrite
-  }
-  let res ← Sym.simp eHave methods { maxSteps := (← get).maxSteps }
-  match res with
-  | .rfl _ _ => return .rfl
-  | .step e' h _ _ => return .step e' h
-
 /-- Core `ExprPtr`-memoized DAG rewriter. -/
 private partial def rwExpr (e : Expr) : DagRwM RwResult := withIncRecDepth do
   let key : ExprPtr := { expr := e }
@@ -153,7 +140,7 @@ where
       if let some (e', h) := (← get).varMap.get? fvarId then
         return .step e' h
       return .rfl
-    -- 2. Term-level `let`-telescope: use `Sym.letToHave` + `Sym.Simp` virtual parallelization
+    -- 2. Term-level `let`-telescope: direct linear `let`/`have` hoisting (no `toBetaApp`)
     if e.isLet then
       return ← rwTermLet e
     -- 3. Top-down (`pre`) rule match: avoids congruence on chains like `f (f ... (f a))` or `mod (mod ...)`
@@ -189,6 +176,53 @@ where
             | .rfl => return .step e2 h12
             | .step e3 h3 => return .step e3 (← mkEqTransFast e e2 e3 h12 h3)
       | _ => return .rfl
+
+  /-- Rewrite a term-level `let`-telescope directly in local context without `toBetaApp`,
+      building a single O(n) `let xᵢ := vᵢ; let yᵢ := vᵢ'; have hᵢ : xᵢ = yᵢ := hvᵢ; ...` proof term. -/
+  rwTermLet (e : Expr) : DagRwM RwResult := do
+    let savedVarMap := (← get).varMap
+    let rec go (cur : Expr) (pfFVars rhsFVars : Array Expr) (anyStep : Bool) : DagRwM RwResult := do
+      match cur with
+      | .letE name type val body nondep =>
+        let valRes ← rwExpr val
+        match valRes with
+        | .rfl =>
+          Sym.withLetDeclS name type val (nondep := nondep) fun x => do
+            let bodyInst ← instantiateRevS body #[x]
+            go bodyInst (pfFVars.push x) (rhsFVars.push x) anyStep
+        | .step val' hVal =>
+          let yName := name.appendAfter "'"
+          let hxName := name.appendAfter "_eq"
+          Sym.withLetDeclS name type val (nondep := nondep) fun x => do
+          Sym.withLetDeclS yName type val' (nondep := nondep) fun y => do
+            let eqTy ← mkAppS₃ (← mkConstS ``Eq [← Sym.getLevel type]) type x y
+            Sym.withLetDeclS hxName eqTy hVal (nondep := true) fun hx => do
+              modify fun s => {
+                s with
+                varMap := s.varMap.insert x.fvarId! (y, hx)
+                cache := s.cache.insert { expr := x } (.step y hx)
+              }
+              let bodyInst ← instantiateRevS body #[x]
+              go bodyInst (pfFVars.push x |>.push y |>.push hx) (rhsFVars.push x |>.push y) true
+      | _ =>
+        let bodyRes ← rwExpr cur
+        modify fun s => { s with varMap := savedVarMap }
+        match bodyRes with
+        | .rfl =>
+          if !anyStep then
+            return .rfl
+          else
+            let hBody ← mkEqReflFast cur
+            let rhs ← mkLetFVars rhsFVars cur (usedLetOnly := true) (generalizeNondepLet := false)
+            let rhs ← Sym.shareCommon rhs
+            let pf ← mkLetFVars pfFVars hBody (usedLetOnly := false) (generalizeNondepLet := false)
+            return .step rhs pf
+        | .step body' hBody =>
+          let rhs ← mkLetFVars rhsFVars body' (usedLetOnly := true) (generalizeNondepLet := false)
+          let rhs ← Sym.shareCommon rhs
+          let pf ← mkLetFVars pfFVars hBody (usedLetOnly := false) (generalizeNondepLet := false)
+          return .step rhs pf
+    go e #[] #[] false
 
 /-- Solve or simplify a goal proposition `target`, peeling Prop-level `let`-telescopes
     and emitting hoisted `have hx : x = v' := hv` proof terms. -/
@@ -234,9 +268,10 @@ private partial def solveTarget (target : Expr) : DagRwM (Option Expr × Option 
       let rR ← rwExpr rhs
       let eqMatch (a b : Expr) : SymM Bool := do
         if isSameExpr a b then return true
+        if a == b then return true
         let a' ← Sym.letToHave a
         let b' ← Sym.letToHave b
-        return isSameExpr a' b'
+        return isSameExpr a' b' || a' == b'
       match rL, rR with
       | .rfl, .rfl =>
         if ← eqMatch lhs rhs then
